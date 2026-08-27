@@ -1,0 +1,1720 @@
+#include "game.h"
+#include "config.h"
+#include "profile.h"
+#include "enemy_behavior.h"
+#include <SDL3/SDL.h>
+
+// 坦克与圆形障碍物碰撞使用的等效半径
+// 车身 28x22，半宽 14/半高 11，取略小的值让碰撞贴合视觉
+#define TANK_CIRCLE_RADIUS 12
+
+// ============================================================================
+// 全局游戏上下文定义
+// ============================================================================
+
+GameContext g_game;
+
+// ============================================================================
+// 游戏状态管理模块实现
+// ============================================================================
+
+// 初始化游戏状态
+void GameState_Init(void) {
+    memset(&g_game, 0, sizeof(GameContext));
+    
+    // 设置默认状态
+    g_game.state = GAME_STATE_MENU;
+    g_game.mode = GAME_MODE_ENDLESS;
+    g_game.paused = 0;
+    g_game.gameOver = 0;
+    g_game.score = 0;
+    g_game.highScore = 0;
+    
+    // 初始化解锁状态
+    g_game.unlockMessageTimer = 0;
+    g_game.showUnlockMessage = 0;
+    g_game.eliteUnlocked = 0;
+    g_game.scoutUnlocked = 0;
+    g_game.suicideUnlocked = 0;
+    g_game.slowerUnlocked = 0;
+    g_game.barrierUnlocked = 0;
+    g_game.newlyUnlockedType = TANK_TYPE_COUNT;
+    strcpy(g_game.unlockMessage, "");
+
+    // 初始化关卡系统
+    g_game.totalLevels = 0;
+    g_game.currentLevelIndex = 0;
+    g_game.levelsCompleted = 0;
+    g_game.levelsUnlocked = 1;
+    
+    g_game.gameSpeed = 0.75f;
+    g_game.showDebugInfo = 0;
+    
+    // 初始化每个关卡的解锁状态
+    for (int i = 0; i < 20; i++) {
+        g_game.levels[i].completed = 0;    // 所有关卡初始未完成
+        g_game.levels[i].unlocked = (i == 0) ? 1 : 0;  // 只有第一关默认解锁
+    }
+    
+    // 初始化敌人状态数组
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        g_game.scoutDodgeState[i] = 0;
+        g_game.scoutDodgeTimer[i] = 0;
+        g_game.scoutDodgeCooldown[i] = 0;
+    }
+}
+
+/* 返回主菜单时把玩家属性重置回 g_config 配置值 */
+void ResetPlayerToConfig(void) {
+    g_game.player.speed = g_config.playerSpeed;
+    g_game.player.maxHealth = g_config.playerHealth;
+    g_game.player.health = g_config.playerHealth;
+    g_game.player.attackPower = g_config.playerAttack;
+    g_game.player.cooldown = 0;
+    // 重量系统默认值（空车）。实际值由模式初始化覆盖。
+    g_game.player.engineLevel = 0;
+    g_game.player.totalWeight = 2.5;
+    g_game.player.effectiveSpeed = 6.0;
+}
+
+/* ========================================================================
+   重量系统：玩家有效速度计算
+   公式（锁定，不可修改）：
+     功率 = 100 + 引擎等级 × 10
+     有效速度 = 基础速度 × (1 + (功率 - 100) / 200) - (总重量 - 2.5) × 0.12
+     有效速度 = clamp(有效速度, 1.5, 10.0)
+   无尽模式优先级高于公式：直接返回 6.0，引擎等级/总重量只读锁定。
+   ======================================================================== */
+void UpdatePlayerEffectiveSpeed(void) {
+    if (g_game.mode == GAME_MODE_ENDLESS) {
+        // 无尽模式绝对锁定：不加载存档，不经过公式，每帧强制覆写（双保险）
+        g_game.player.engineLevel = 0;
+        g_game.player.totalWeight = 2.5;
+        g_game.player.effectiveSpeed = 6.0;
+        return;
+    }
+    // 关卡模式：按公式计算
+    // base 用 g_game.player.speed（调试面板"玩家速度"滑块的值），而非 g_config.playerSpeed
+    // 这样调试面板调整滑块会实时影响 effectiveSpeed 的基础值
+    double power = 100.0 + (double)g_game.player.engineLevel * 10.0;
+    double base = (double)g_game.player.speed;  // 调试面板"玩家速度"滑块值
+    double v = base * (1.0 + (power - 100.0) / 200.0)
+             - (g_game.player.totalWeight - 2.5) * 0.12;
+    if (v < 1.5) v = 1.5;
+    if (v > 10.0) v = 10.0;
+    g_game.player.effectiveSpeed = v;
+}
+
+// 重置游戏状态并初始化游戏
+void GameState_Reset(void) {
+    int oldHighScore = g_game.highScore;
+    int oldTotalLevels = g_game.totalLevels;
+    int oldCurrentLevelIndex = g_game.currentLevelIndex;
+    int oldLevelsCompleted = g_game.levelsCompleted;
+    int oldLevelsUnlocked = g_game.levelsUnlocked;
+    int oldShowDebugInfo = g_game.showDebugInfo;
+
+    GameContext oldGame = g_game;
+
+    // 销毁所有敌人的 C++ 行为组件（memset 会清零 behavior 指针导致泄漏）
+    EnemyBehavior_DestroyAll();
+
+    memset(&g_game, 0, sizeof(GameContext));
+
+    g_game.highScore = oldHighScore;
+    g_game.totalLevels = oldTotalLevels;
+    g_game.currentLevelIndex = oldCurrentLevelIndex;
+    g_game.levelsCompleted = oldLevelsCompleted;
+    g_game.levelsUnlocked = oldLevelsUnlocked;
+    g_game.showDebugInfo = oldShowDebugInfo;
+    g_game.gameSpeed = oldGame.gameSpeed;
+    g_game.state = GAME_STATE_MENU;
+    g_game.mode = GAME_MODE_ENDLESS;
+    g_game.paused = 0;
+    g_game.gameOver = 0;
+    g_game.score = 0;
+    g_game.unlockMessageTimer = 0;
+    g_game.showUnlockMessage = 0;
+    g_game.eliteUnlocked = 0;
+    g_game.scoutUnlocked = 0;
+    g_game.suicideUnlocked = 0;
+    g_game.slowerUnlocked = 0;
+    g_game.barrierUnlocked = 0;
+    g_game.newlyUnlockedType = TANK_TYPE_COUNT;
+    strcpy(g_game.unlockMessage, "");
+
+    for (int i = 0; i < oldTotalLevels && i < 20; i++) {
+        g_game.levels[i] = oldGame.levels[i];
+    }
+
+    g_game.player.x = WIDTH / 2;
+    g_game.player.y = HEIGHT - 100;
+    g_game.player.angle = -90 * PI / 180;
+    g_game.player.turretAngle = -90 * PI / 180;
+    g_game.player.speed = g_config.playerSpeed;
+    g_game.player.maxHealth = g_config.playerHealth;
+    g_game.player.health = g_config.playerHealth;
+    g_game.player.cooldown = 0;
+    // 重量系统默认值（空车），模式初始化会覆盖
+    g_game.player.engineLevel = 0;
+    g_game.player.totalWeight = 2.5;
+    g_game.player.effectiveSpeed = 6.0;
+    g_game.player.tankType = TANK_TYPE_NORMAL;
+    g_game.player.attackPower = g_config.playerAttack;
+    
+    // 重置敌人
+    g_game.enemyCount = 0;
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        g_game.enemies[i].health = 0;
+    }
+    
+    // 重置子弹
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        g_game.bullets[i].active = 0;
+    }
+    
+    // 重置生成计时
+    g_game.normalSpawnTimer = 0;
+    g_game.eliteSpawnTimer = 0;
+    g_game.scoutSpawnTimer = 0;
+}
+
+// 获取游戏状态名称
+const char* GameState_GetStateName(GameState state) {
+    switch (state) {
+        case GAME_STATE_MENU: return "主菜单";
+        case GAME_STATE_PLAYING: return "游戏中";
+        case GAME_STATE_PAUSED: return "已暂停";
+        case GAME_STATE_OVER: return "游戏结束";
+        case GAME_STATE_LEVEL_SELECT: return "关卡选择";
+        case GAME_STATE_LEVEL_COMPLETE: return "关卡完成";
+        case GAME_STATE_MENU_3D: return "3D 展示";
+        default: return "未知状态";
+    }
+}
+
+// 获取游戏模式名称
+const char* GameState_GetModeName(GameMode mode) {
+    switch (mode) {
+        case GAME_MODE_ENDLESS: return "无尽模式";
+        case GAME_MODE_LEVEL: return "关卡模式";
+        default: return "未知模式";
+    }
+}
+
+// ============================================================================
+// 游戏初始化函数
+// ============================================================================
+
+// 初始化游戏
+void InitGame() {
+    // 使用新的状态容器
+    GameState_Reset();
+    
+    // 初始化障碍物
+    InitPermanentObstacles();
+    InitDestroyableObstacles();
+    InitBarriers();
+    
+    // 初始化前2辆普通坦克
+    for (int i = 0; i < 2; i++) {
+        SpawnNormalTank();
+    }
+}
+
+// 无尽模式初始化
+void InitEndlessGame() {
+    SDL_Log("InitEndlessGame: start");
+    GameState_Reset();
+    SDL_Log("InitEndlessGame: state reset done");
+
+    g_game.mode = GAME_MODE_ENDLESS;
+    g_game.state = GAME_STATE_PLAYING;
+
+    // 无尽模式绝对锁定：强制空车状态，不加载任何养成数据
+    // UpdatePlayerEffectiveSpeed 每帧也会覆写（双保险），调试面板滑块在此模式禁用
+    g_game.player.engineLevel = 0;
+    g_game.player.totalWeight = 2.5;
+    g_game.player.effectiveSpeed = 6.0;
+
+    SDL_Log("InitEndlessGame: spawning obstacles");
+    InitPermanentObstacles();
+    InitDestroyableObstacles();
+    InitBarriers();
+    SDL_Log("InitEndlessGame: obstacles done");
+
+    SDL_Log("InitEndlessGame: spawning tanks");
+    for (int i = 0; i < 2; i++) {
+        SpawnNormalTank();
+    }
+    /* 立即构建导航网格，避免 A* 可视化延迟出现 */
+    EnsureNavGridBuilt();
+    SDL_Log("InitEndlessGame: done, enemies=%d", g_game.enemyCount);
+}
+
+// 关卡模式初始化
+void InitLevelGame(int levelIndex) {
+    SDL_Log("InitLevelGame: start level=%d", levelIndex);
+    if (levelIndex >= 0 && levelIndex < g_game.totalLevels) {
+        g_game.currentLevelIndex = levelIndex;
+        
+        // 初始化游戏
+        GameState_Reset();
+        
+        g_game.mode = GAME_MODE_LEVEL;
+        g_game.state = GAME_STATE_PLAYING;
+        g_game.currentLevel = g_game.levels[levelIndex];
+        
+        // 初始化障碍物
+        InitPermanentObstacles();
+        InitDestroyableObstacles();
+        
+        // 设置玩家
+        g_game.player.x = WIDTH / 2;
+        g_game.player.y = HEIGHT - 200;
+        g_game.player.angle = -90 * PI / 180;
+        g_game.player.turretAngle = -90 * PI / 180;
+        g_game.player.speed = g_config.playerSpeed;
+        g_game.player.maxHealth = g_config.playerHealth;
+        g_game.player.health = g_config.playerHealth;
+        g_game.player.cooldown = 0;
+        g_game.player.tankType = TANK_TYPE_NORMAL;
+        g_game.player.attackPower = g_config.playerAttack;
+        // 关卡模式：从 profile.json 继承养成数据（引擎等级/总重量）
+        // effectiveSpeed 由 UpdatePlayerEffectiveSpeed 首帧计算填入
+        g_game.player.engineLevel = g_profile.engineLevel;
+        g_game.player.totalWeight = g_profile.totalWeight;
+        g_game.player.effectiveSpeed = 6.0; // 占位，首帧 UpdateGameLogic 会重算
+        
+        // 初始化波次系统
+        SetupWavesForLevel(&g_game.levels[levelIndex]);
+        
+        printf("关卡 %d [%s] 开始运行\n",
+               g_game.levels[levelIndex].levelNumber,
+               g_game.levels[levelIndex].name);
+
+        /* 立即构建导航网格 */
+        EnsureNavGridBuilt();
+    }
+}
+
+// 处理命令行参数，控制启动模式与状态（launcher 调用）
+void GameState_ApplyCommandLineArgs(int argc, char* argv[]) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--endless") == 0 || strcmp(argv[i], "endless") == 0) {
+            InitEndlessGame();
+        } else if (strcmp(argv[i], "--level") == 0 || strcmp(argv[i], "level") == 0) {
+            if (g_game.totalLevels == 0) InitLevels();
+            g_game.mode = GAME_MODE_LEVEL;
+            g_game.state = GAME_STATE_LEVEL_SELECT;
+        } else if (strcmp(argv[i], "--dev") == 0 || strcmp(argv[i], "dev") == 0) {
+            g_game.state = GAME_STATE_DEV_OPTIONS;
+        }
+    }
+}
+
+// ============================================================================
+// 关卡管理系统
+// ============================================================================
+
+// 初始化关卡系统
+void InitLevels() {
+    g_game.totalLevels = 0;
+
+    AddLevel(1, "Suicide Test", 0, 0, 0, 1, 100, WIN_CONDITION_KILL_ALL, 100, "Test suicide tank");
+    AddLevel(2, "Scout Arena", 0, 0, 2, 0, 100, WIN_CONDITION_SCORE, 300, "A scout tank test");
+    AddLevel(3, "Mixed Assault", 1, 1, 1, 0, 100, WIN_CONDITION_SCORE, 500, "Mixed enemy test");
+
+    for (int i = 0; i < g_game.totalLevels; i++) {
+        g_game.levels[i].unlocked = 1;
+    }
+    g_game.levelsUnlocked = g_game.totalLevels;
+}
+
+// 添加关卡的接口函数
+void AddLevel(int levelNum, const char* name, int normal, int elite, int scout, int suicide,
+              int interval, WinCondition winCondition, int targetScore, const char* desc) {
+    if (g_game.totalLevels < 20) {
+        g_game.levels[g_game.totalLevels].levelNumber = levelNum;
+        strcpy(g_game.levels[g_game.totalLevels].name, name);
+        g_game.levels[g_game.totalLevels].normalTanks = normal;
+        g_game.levels[g_game.totalLevels].eliteTanks = elite;
+        g_game.levels[g_game.totalLevels].scoutTanks = scout;
+        g_game.levels[g_game.totalLevels].suicideTanks = suicide;
+        g_game.levels[g_game.totalLevels].spawnInterval = interval;
+        g_game.levels[g_game.totalLevels].winCondition = winCondition;
+        g_game.levels[g_game.totalLevels].targetScore = targetScore;
+        g_game.levels[g_game.totalLevels].hasBoss = 0;
+        g_game.levels[g_game.totalLevels].bossType = 0;
+        strcpy(g_game.levels[g_game.totalLevels].description, desc);
+        g_game.totalLevels++;
+    }
+}
+
+// 开始指定关卡
+void StartLevel(int levelIndex) {
+    if (levelIndex >= 0 && levelIndex < g_game.totalLevels) {
+        g_game.currentLevelIndex = levelIndex;
+        g_game.currentLevel = g_game.levels[levelIndex];
+        InitGame();
+        g_game.state = GAME_STATE_PLAYING;
+    }
+}
+
+// ============================================================================
+// 胜利条件系统
+// ============================================================================
+
+// 无尽模式胜利条件
+void CheckEndlessWinCondition() {
+    if (g_game.player.health <= 0) {
+        g_game.state = GAME_STATE_OVER;
+        
+        // 更新最高分
+        if (g_game.score > g_game.highScore) {
+            g_game.highScore = g_game.score;
+        }
+    }
+}
+
+// 关卡模式胜利条件
+// 关卡模式胜利条件（修改版本）
+// 修改版本
+void CheckLevelWinCondition() {
+    // 玩家死亡则游戏结束
+    if (g_game.player.health <= 0) {
+        g_game.state = GAME_STATE_OVER;
+        return;
+    }
+
+    // 只在游戏进行中才检测
+    if (g_game.state != GAME_STATE_PLAYING) return;
+
+    // 获取当前关卡的数据
+    Level* level = &g_game.levels[g_game.currentLevelIndex];
+    
+    // 需要在游戏运行一段时间才开始判断
+    // 设定最小游戏时间（防止误触发）
+    static int minPlayTime = 0;
+    if (minPlayTime < 60) {  // 至少1秒才检测胜利
+        minPlayTime++;
+        return;
+    }
+
+    // 统计存活敌人（在 switch 外部计算）
+    int aliveEnemies = 0;
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (g_game.enemies[i].health > 0) {
+            aliveEnemies++;
+        }
+    }
+
+    int levelComplete = 0;
+    
+    switch (level->winCondition) {
+        case WIN_CONDITION_SCORE: // 积分胜利
+            if (g_game.score >= level->targetScore && level->targetScore > 0) {
+                // 确保至少获得一个积分
+                if (g_game.score > 0) {
+                    levelComplete = 1;
+                }
+            }
+            break;
+
+        case WIN_CONDITION_KILL_ALL: // 击杀所有敌人
+            // 击杀所有敌人，并且生成过敌人
+            if (aliveEnemies == 0 && g_game.enemyCount > 0) {
+                levelComplete = 1;
+            }
+            break;
+
+        case WIN_CONDITION_DEFEAT_BOSS: // 击败 Boss
+            // 后续需要 BOSS 特定的检测逻辑
+            if (g_game.score >= level->targetScore && level->targetScore > 0) {
+                levelComplete = 1;
+            }
+            break;
+    }
+    
+    // 只在满足条件时才标记完成
+    if (levelComplete) {
+        minPlayTime = 0;  // 重置计时器
+        g_game.state = GAME_STATE_LEVEL_COMPLETE;
+        
+        // 标记当前关卡为已完成
+        if (!g_game.levels[g_game.currentLevelIndex].completed) {
+            g_game.levels[g_game.currentLevelIndex].completed = 1;
+            g_game.levelsCompleted++;
+            
+            // 解锁下一关
+            int nextLevel = g_game.currentLevelIndex + 1;
+            if (nextLevel < g_game.totalLevels && !g_game.levels[nextLevel].unlocked) {
+                g_game.levels[nextLevel].unlocked = 1;
+                g_game.levelsUnlocked++;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 坦克配置表（数据驱动，新增类型只需在此表加一行）
+// ============================================================================
+
+/* 注意：此表在 LoadConfig 之后通过 ApplyConfigToTankConfigs 从 g_config 同步填充。
+   保留非 const 便于运行时热更新。 */
+TankConfig g_tankConfigs[TANK_TYPE_COUNT] = {0};
+
+/* 从 g_config 同步值到 g_tankConfigs（每次 LoadConfig 调用一次） */
+void ApplyConfigToTankConfigs(void) {
+    for (int t = 0; t < TANK_TYPE_COUNT; t++) {
+        g_tankConfigs[t].pressure      = g_config.tanks[t].pressure;
+        g_tankConfigs[t].maxOnField    = g_config.tanks[t].maxOnField;
+        g_tankConfigs[t].spawnScore    = g_config.tanks[t].spawnScore;
+        g_tankConfigs[t].spawnInterval = g_config.tanks[t].spawnInterval;
+    }
+}
+
+const TankConfig* GetTankConfig(TankType type) {
+    if (type < 0 || type >= TANK_TYPE_COUNT) return NULL;
+    return &g_tankConfigs[type];
+}
+
+// ============================================================================
+// 压力值系统
+// ============================================================================
+
+double GetTankPressure(TankType type) {
+    const TankConfig* c = GetTankConfig(type);
+    if (!c) return 1.0;
+    // 屏障坦克在场时，自爆坦克压力值降为 1.5（让位给控场单位）
+    if (type == TANK_TYPE_SUICIDE && CountTankType(TANK_TYPE_BARRIER) > 0) {
+        return 1.5;
+    }
+    return (double)c->pressure;
+}
+
+double GetCurrentPressure(void) {
+    double total = 0.0;
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (g_game.enemies[i].health > 0) {
+            total += GetTankPressure(g_game.enemies[i].tankType);
+        }
+    }
+    return total;
+}
+
+double CountTypePressure(TankType type) {
+    double total = 0.0;
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (g_game.enemies[i].health > 0 && g_game.enemies[i].tankType == type) {
+            total += GetTankPressure(type);
+        }
+    }
+    return total;
+}
+
+// 单类型压力上限（无尽模式）：曲线配额 × pressure
+//   曲线配额 = -1（不限制）→ 返回总压力上限（只受总压力约束）
+//   曲线配额 ≥ 0 → 返回 配额 × pressure
+static double GetTypeDynamicCap(TankType type) {
+    const TankConfig* c = GetTankConfig(type);
+    if (!c) return 0.0;
+
+    int score = g_game.score;
+    if (score < c->spawnScore) return 0.0;
+
+    double pr = GetTankPressure(type);
+
+    /* 无尽模式：曲线配额为唯一数量上限 */
+    int curveCap = GetCurveTankCountCapForScore(score, type);
+    if (curveCap < 0) {
+        /* 不限制：单类型压力上限 = 总压力上限（只受总压力约束） */
+        return (double)GetPressureLimit();
+    }
+    return curveCap * pr;
+}
+
+double GetTypePressureCap(TankType type) {
+    // 关卡模式：直接用 maxOnField × pressure
+    if (g_game.mode != GAME_MODE_ENDLESS) {
+        const TankConfig* c = GetTankConfig(type);
+        return c ? c->maxOnField * GetTankPressure(type) : 0.0;
+    }
+    return GetTypeDynamicCap(type);
+}
+
+// 压力曲线查询：返回某 score 对应的总压力上限
+//   curvePointCount < 2 → 回退到原硬编码 if-else（保证迁移期行为不变）
+//   阶梯模式（默认）：取左侧点的 pressureLimit
+//   线性模式：相邻点线性插值，向下取整
+int GetPressureLimitForScore(int score) {
+    int n = g_config.curvePointCount;
+
+    // 曲线无效：回退到原硬编码默认值（与迁移前完全一致）
+    if (n < 2) {
+        if      (score < 500)   return 5;
+        else if (score < 1000)  return 6;
+        else if (score < 1500)  return 7;
+        else if (score < 2000)  return 8;
+        else if (score < 2500)  return 9;
+        else if (score < 3000)  return 10;
+        else if (score < 3500)  return 11;
+        else if (score < 5000)  return 12;
+        else if (score < 7000)  return 13;
+        else                    return 14 + (score - 7000) / 1500;
+    }
+
+    PressureCurvePoint *pts = g_config.curvePoints;
+
+    // 边界：低于第一点用第一点的值（防止曲线从 0 之前开始时无定义）
+    if (score < pts[0].score) return pts[0].pressureLimit;
+    // 边界：≥ 最后一点用最后一点的值
+    if (score >= pts[n-1].score) return pts[n-1].pressureLimit;
+
+    // 找到右侧点 i（score 落在 [pts[i-1].score, pts[i].score) 区间内）
+    for (int i = 1; i < n; i++) {
+        if (score < pts[i].score) {
+            // 阶梯模式：返回左侧点的值（与硬编码 if-else 行为一致）
+            if (g_config.curveInterpMode == 0) {
+                return pts[i-1].pressureLimit;
+            }
+            // 线性模式：在 pts[i-1] 和 pts[i] 之间线性插值
+            int s0 = pts[i-1].score, s1 = pts[i].score;
+            int p0 = pts[i-1].pressureLimit, p1 = pts[i].pressureLimit;
+            int delta = s1 - s0;
+            if (delta <= 0) return p0;  // 防御性：两点同分
+            int interp = p0 + (int)((double)(p1 - p0) * (double)(score - s0) / (double)delta);
+            return interp;
+        }
+    }
+    return pts[n-1].pressureLimit;  // 理论不可达，保险
+}
+
+// 压力曲线查询：返回某类型在指定 score 下的场上软上限（count 单位）
+//   返回 -1 = 不限制（沿用现有 maxOnField + 解锁系统）
+//   tankCounts 始终按阶梯取左侧点（离散值不参与线性插值）
+int GetCurveTankCountCapForScore(int score, TankType type) {
+    if (type < 0 || type >= TANK_TYPE_COUNT) return -1;
+    int n = g_config.curvePointCount;
+    if (n < 2) return -1;
+
+    PressureCurvePoint *pts = g_config.curvePoints;
+    int idx = 0;  // 默认取第一点
+
+    if (score < pts[0].score) {
+        idx = 0;
+    } else if (score >= pts[n-1].score) {
+        idx = n - 1;
+    } else {
+        for (int i = 1; i < n; i++) {
+            if (score < pts[i].score) {
+                idx = i - 1;  // 阶梯取左侧
+                break;
+            }
+        }
+    }
+    return pts[idx].tankCounts[type];
+}
+
+int GetPressureLimit(void) {
+    if (g_game.mode != GAME_MODE_ENDLESS) return g_config.pressureLimitLevel;
+
+    int limit = GetPressureLimitForScore(g_game.score);
+    if (limit < g_config.pressureLimitMin) limit = g_config.pressureLimitMin;
+    return limit;
+}
+
+double GetSpawnSpeedFactor(void) {
+    if (g_game.mode != GAME_MODE_ENDLESS) return 1.0;
+
+    int score = g_game.score;
+    if (score < 1000) {
+        return 0.5 + 0.2 * (score / 1000.0);
+    } else if (score < 3000) {
+        return 0.7 + 0.15 * ((score - 1000) / 2000.0);
+    } else if (score < 10000) {
+        // 3000分 1.0 → 10000分 1.5，缓慢增长
+        return 1.0 + 0.5 * ((score - 3000) / 7000.0);
+    }
+    return g_config.spawnSpeedFactorMax;
+}
+
+int GetSpawnInterval(TankType type) {
+    const TankConfig* c = GetTankConfig(type);
+    int base = c ? c->spawnInterval : 200;
+
+    double factor = GetSpawnSpeedFactor();
+    int result = (int)(base * factor);
+    if (result < 20) result = 20;
+    return result;
+}
+
+int CanSpawnTank(TankType type) {
+    if (g_game.enemyCount >= MAX_ENEMIES) return 0;
+
+    const TankConfig* c = GetTankConfig(type);
+    if (!c) return 0;
+
+    /* 无尽模式：曲线配额为唯一数量上限
+       -1 = 不限制（只受总压力和 MAX_ENEMIES 约束）
+        0 = 该类型在此分数段不生成
+       ≥1 = 场上数量上限 */
+    if (g_game.mode == GAME_MODE_ENDLESS) {
+        int curveCap = GetCurveTankCountCapForScore(g_game.score, type);
+        if (curveCap >= 0 && CountTankType(type) >= curveCap) return 0;
+    } else {
+        /* 关卡模式：沿用 maxOnField */
+        if (CountTankType(type) >= c->maxOnField) return 0;
+    }
+
+    double newPressure = GetCurrentPressure() + GetTankPressure(type);
+    if (newPressure > GetPressureLimit()) return 0;
+
+    if (CountTypePressure(type) >= GetTypePressureCap(type)) return 0;
+
+    return 1;
+}
+
+// ============================================================================
+// 爆炸系统
+// ============================================================================
+
+// 发射子弹
+void FireBullet(Tank* tank, int isPlayer) {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (!g_game.bullets[i].active) {
+            g_game.bullets[i].x = tank->x;
+            g_game.bullets[i].y = tank->y;
+            g_game.bullets[i].angle = tank->turretAngle;
+            g_game.bullets[i].isPlayer = isPlayer;
+            g_game.bullets[i].bulletType = tank->tankType;
+            g_game.bullets[i].shooterIndex = -1;  // 默认值
+            g_game.bullets[i].isSlow = 0;  // 默认非减速弹
+            g_game.bullets[i].hasTarget = 0;  // 默认无锁定目标
+
+            if (isPlayer) {
+                g_game.bullets[i].speed = g_config.bulletSpeedPlayer;
+            } else {
+                switch (tank->tankType) {
+                    case TANK_TYPE_NORMAL:
+                        g_game.bullets[i].speed = g_config.bulletSpeedNormal;
+                        break;
+                    case TANK_TYPE_ELITE:
+                        g_game.bullets[i].speed = g_config.bulletSpeedElite;
+                        break;
+                    case TANK_TYPE_SCOUT:
+                        g_game.bullets[i].speed = g_config.bulletSpeedScout;
+                        break;
+                    case TANK_TYPE_SLOWER:
+                        g_game.bullets[i].speed = g_config.bulletSpeedSlower;
+                        g_game.bullets[i].isSlow = 1;  // 减速弹
+                        // 索敌：锁定玩家当前位置作为引爆点
+                        g_game.bullets[i].targetX = g_game.player.x;
+                        g_game.bullets[i].targetY = g_game.player.y;
+                        g_game.bullets[i].hasTarget = 1;
+                        break;
+                    case TANK_TYPE_SHIELD:
+                        g_game.bullets[i].speed = g_config.bulletSpeedNormal;
+                        break;
+                    default:
+                        g_game.bullets[i].speed = g_config.bulletSpeedDefault;
+                        break;
+                }
+
+                // 记录敌人发射者的索引
+                for (int j = 0; j < MAX_ENEMIES; j++) {
+                    if (&g_game.enemies[j] == tank) {
+                        g_game.bullets[i].shooterIndex = j;
+                        break;
+                    }
+                }
+            }
+
+            g_game.bullets[i].active = 1;
+            break;
+        }
+    }
+}
+
+// 更新子弹位置
+void UpdateBullets() {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (g_game.bullets[i].active) {
+            g_game.bullets[i].x += g_game.bullets[i].speed * cos(g_game.bullets[i].angle);
+            g_game.bullets[i].y += g_game.bullets[i].speed * sin(g_game.bullets[i].angle);
+
+            // 减速弹索敌引爆：到达锁定目标位置附近即爆炸生成减速区域
+            if (g_game.bullets[i].isSlow && g_game.bullets[i].hasTarget) {
+                double dx = g_game.bullets[i].x - g_game.bullets[i].targetX;
+                double dy = g_game.bullets[i].y - g_game.bullets[i].targetY;
+                if (dx * dx + dy * dy < g_config.tanks[TANK_TYPE_SLOWER].slowerBulletDetonateDist * g_config.tanks[TANK_TYPE_SLOWER].slowerBulletDetonateDist) {
+                    CreateSlowZone(g_game.bullets[i].targetX, g_game.bullets[i].targetY);
+                    g_game.bullets[i].active = 0;
+                    continue;
+                }
+            }
+
+            if (g_game.bullets[i].x < 0 || g_game.bullets[i].x > WIDTH ||
+                    g_game.bullets[i].y < 0 || g_game.bullets[i].y > HEIGHT) {
+                g_game.bullets[i].active = 0;
+            }
+        }
+    }
+}
+
+// 更新解锁信息计时
+void UpdateUnlockMessage() {
+    if (g_game.unlockMessageTimer > 0) {
+        g_game.unlockMessageTimer--;
+        if (g_game.unlockMessageTimer <= 0) {
+            g_game.showUnlockMessage = 0;
+        }
+    }
+}
+
+// ============================================================================
+// 碰撞检测系统
+// ============================================================================
+
+// 爆炸范围伤害
+// isPlayer=1 表示是玩家放的爆炸（打敌人），isPlayer=0 表示敌人放的（打玩家）
+void ApplyExplosionDamage(double x, double y, double radius, int damage, int isPlayer) {
+    if (isPlayer) {
+        // 玩家爆炸伤害敌人
+        for (int i = 0; i < MAX_ENEMIES; i++) {
+            if (g_game.enemies[i].health <= 0) continue;
+            double dx = g_game.enemies[i].x - x;
+            double dy = g_game.enemies[i].y - y;
+            double dist = sqrt(dx*dx + dy*dy);
+            if (dist < radius) {
+                double falloff = 1.0 - dist / radius;
+                int actualDamage = (int)(damage * (0.5 + 0.5 * falloff));
+                g_game.enemies[i].health -= actualDamage;
+                if (g_game.enemies[i].health <= 0) {
+                    EnemyBehavior_Destroy(g_game.enemies[i].behavior);
+                    g_game.enemies[i].behavior = NULL;
+                    g_game.enemyCount--;
+                    if (g_game.enemies[i].tankType == TANK_TYPE_ELITE) {
+                        g_game.score += 20;
+                    } else if (g_game.enemies[i].tankType == TANK_TYPE_SCOUT) {
+                        g_game.score += 15;
+                    } else {
+                        g_game.score += 10;
+                    }
+                }
+            }
+        }
+    } else {
+        // 敌人爆炸伤害玩家
+        double dx = g_game.player.x - x;
+        double dy = g_game.player.y - y;
+        double dist = sqrt(dx*dx + dy*dy);
+        if (dist < radius) {
+            double falloff = 1.0 - dist / radius;
+            int actualDamage = (int)(damage * (0.5 + 0.5 * falloff));
+            g_game.player.health -= actualDamage;
+        }
+
+        // 也伤害其他敌人（友军伤害）
+        for (int i = 0; i < MAX_ENEMIES; i++) {
+            if (g_game.enemies[i].health <= 0) continue;
+            double dx2 = g_game.enemies[i].x - x;
+            double dy2 = g_game.enemies[i].y - y;
+            double dist2 = sqrt(dx2*dx2 + dy2*dy2);
+            if (dist2 < radius && dist2 > 1) {
+                double falloff = 1.0 - dist2 / radius;
+                int actualDamage = (int)(damage * 0.5 * falloff);
+                g_game.enemies[i].health -= actualDamage;
+                if (g_game.enemies[i].health <= 0) {
+                    EnemyBehavior_Destroy(g_game.enemies[i].behavior);
+                    g_game.enemies[i].behavior = NULL;
+                    g_game.enemyCount--;
+                    if (g_game.enemies[i].tankType == TANK_TYPE_ELITE) {
+                        g_game.score += 20;
+                    } else if (g_game.enemies[i].tankType == TANK_TYPE_SCOUT) {
+                        g_game.score += 15;
+                    } else {
+                        g_game.score += 10;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 减速区域系统
+// ============================================================================
+
+// 更新减速区域计时
+void UpdateSlowZones(void) {
+    for (int i = 0; i < MAX_SLOW_ZONES; i++) {
+        if (g_game.slowZones[i].active) {
+            g_game.slowZones[i].timer--;
+            if (g_game.slowZones[i].timer <= 0) {
+                g_game.slowZones[i].active = 0;
+            }
+        }
+    }
+}
+
+// 在指定位置创建减速区域
+void CreateSlowZone(double x, double y) {
+    for (int i = 0; i < MAX_SLOW_ZONES; i++) {
+        if (!g_game.slowZones[i].active) {
+            g_game.slowZones[i].x = x;
+            g_game.slowZones[i].y = y;
+            g_game.slowZones[i].radius = g_config.tanks[TANK_TYPE_SLOWER].slowerZoneRadius;
+            g_game.slowZones[i].timer = g_config.tanks[TANK_TYPE_SLOWER].slowerZoneDuration;
+            g_game.slowZones[i].active = 1;
+            return;
+        }
+    }
+}
+
+// 判断点是否在任意活跃减速区域内
+int IsInSlowZone(double x, double y) {
+    for (int i = 0; i < MAX_SLOW_ZONES; i++) {
+        if (g_game.slowZones[i].active) {
+            double dx = x - g_game.slowZones[i].x;
+            double dy = y - g_game.slowZones[i].y;
+            double dist2 = dx * dx + dy * dy;
+            double r = g_game.slowZones[i].radius;
+            if (dist2 < r * r) return 1;
+        }
+    }
+    return 0;
+}
+
+// 玩家在减速区域内时的速度系数（不在则返回1.0）
+// 仅对玩家生效，敌人免疫减速区域
+double GetPlayerSpeedInSlowZone(void) {
+    if (IsInSlowZone(g_game.player.x, g_game.player.y)) {
+        return g_config.tanks[TANK_TYPE_SLOWER].slowerSlowFactor;
+    }
+    return 1.0;
+}
+
+// ============================================================================
+// 屏障系统
+// ============================================================================
+
+void InitBarriers(void) {
+    for (int i = 0; i < MAX_BARRIERS; i++) {
+        g_game.barriers[i].active = 0;
+    }
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        g_game.barrierDeployCooldown[i] = 0;
+    }
+    g_game.barrierSpawnCooldown = g_config.tanks[TANK_TYPE_BARRIER].spawnInterval;
+}
+
+void UpdateBarriers(void) {
+    for (int i = 0; i < MAX_BARRIERS; i++) {
+        if (g_game.barriers[i].active) {
+            g_game.barriers[i].timer--;
+            if (g_game.barriers[i].timer <= 0) {
+                g_game.barriers[i].active = 0;
+            }
+        }
+    }
+}
+
+int CountActiveBarriersOfOwner(int ownerIndex) {
+    int count = 0;
+    for (int i = 0; i < MAX_BARRIERS; i++) {
+        if (g_game.barriers[i].active && g_game.barriers[i].ownerIndex == ownerIndex) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int CountAllActiveBarriers(void) {
+    int count = 0;
+    for (int i = 0; i < MAX_BARRIERS; i++) {
+        if (g_game.barriers[i].active) count++;
+    }
+    return count;
+}
+
+static int FindOldestBarrierOfOwner(int ownerIndex) {
+    int oldestIdx = -1;
+    int minTimer = INT_MAX;
+    for (int i = 0; i < MAX_BARRIERS; i++) {
+        if (g_game.barriers[i].active && g_game.barriers[i].ownerIndex == ownerIndex) {
+            if (g_game.barriers[i].timer < minTimer) {
+                minTimer = g_game.barriers[i].timer;
+                oldestIdx = i;
+            }
+        }
+    }
+    return oldestIdx;
+}
+
+void DeployBarrier(int ownerIndex) {
+    if (ownerIndex < 0 || ownerIndex >= MAX_ENEMIES) return;
+    if (g_game.enemies[ownerIndex].health <= 0) return;
+    if (g_game.enemies[ownerIndex].tankType != TANK_TYPE_BARRIER) return;
+
+    int count = CountActiveBarriersOfOwner(ownerIndex);
+    int slotIdx = -1;
+
+    if (count >= MAX_BARRIERS_PER_TANK) {
+        slotIdx = FindOldestBarrierOfOwner(ownerIndex);
+    } else {
+        for (int i = 0; i < MAX_BARRIERS; i++) {
+            if (!g_game.barriers[i].active) {
+                slotIdx = i;
+                break;
+            }
+        }
+    }
+
+    if (slotIdx < 0) return;
+
+    double px = g_game.player.x;
+    double py = g_game.player.y;
+    double angle = g_game.player.angle;
+    double bx = px + cos(angle) * g_config.tanks[TANK_TYPE_BARRIER].barrierDeployRadius;
+    double by = py + sin(angle) * g_config.tanks[TANK_TYPE_BARRIER].barrierDeployRadius;
+
+    if (bx < g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0) bx = g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0;
+    if (bx > WIDTH - g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0) bx = WIDTH - g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0;
+    if (by < g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0) by = g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0;
+    if (by > HEIGHT - g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0) by = HEIGHT - g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0;
+
+    // 重合检测：与障碍物/敌人/其他屏障重合时，尝试周围 8 个方向偏移
+    double offsets[9][2] = {
+        {0, 0},
+        {g_config.tanks[TANK_TYPE_BARRIER].barrierSize, 0}, {-g_config.tanks[TANK_TYPE_BARRIER].barrierSize, 0},
+        {0, g_config.tanks[TANK_TYPE_BARRIER].barrierSize}, {0, -g_config.tanks[TANK_TYPE_BARRIER].barrierSize},
+        {g_config.tanks[TANK_TYPE_BARRIER].barrierSize, g_config.tanks[TANK_TYPE_BARRIER].barrierSize}, {-g_config.tanks[TANK_TYPE_BARRIER].barrierSize, g_config.tanks[TANK_TYPE_BARRIER].barrierSize},
+        {g_config.tanks[TANK_TYPE_BARRIER].barrierSize, -g_config.tanks[TANK_TYPE_BARRIER].barrierSize}, {-g_config.tanks[TANK_TYPE_BARRIER].barrierSize, -g_config.tanks[TANK_TYPE_BARRIER].barrierSize}
+    };
+    int found = 0;
+    for (int o = 0; o < 9; o++) {
+        double tx = bx + offsets[o][0];
+        double ty = by + offsets[o][1];
+        if (tx < g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0 || tx > WIDTH - g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0) continue;
+        if (ty < g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0 || ty > HEIGHT - g_config.tanks[TANK_TYPE_BARRIER].barrierSize / 2.0) continue;
+
+        // 检查与永久障碍物
+        int blocked = 0;
+        for (int i = 0; i < PERMANENT_OBSTACLE_COUNT && !blocked; i++) {
+            PermanentObstacle* po = &g_game.permanentObstacles[i];
+            if (tx + g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 > po->x - po->width/2.0 &&
+                tx - g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 < po->x + po->width/2.0 &&
+                ty + g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 > po->y - po->height/2.0 &&
+                ty - g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 < po->y + po->height/2.0) {
+                blocked = 1;
+            }
+        }
+        // 检查与可破坏障碍物
+        for (int i = 0; i < DESTROYABLE_OBSTACLE_COUNT && !blocked; i++) {
+            if (g_game.destroyableObstacles[i].health <= 0) continue;
+            Obstacle* obs = &g_game.destroyableObstacles[i];
+            if (tx + g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 > obs->x - obs->width/2.0 &&
+                tx - g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 < obs->x + obs->width/2.0 &&
+                ty + g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 > obs->y - obs->height/2.0 &&
+                ty - g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 < obs->y + obs->height/2.0) {
+                blocked = 1;
+            }
+        }
+        // 检查与其他屏障
+        for (int i = 0; i < MAX_BARRIERS && !blocked; i++) {
+            if (!g_game.barriers[i].active || i == slotIdx) continue;
+            Barrier* ob = &g_game.barriers[i];
+            if (fabs(tx - ob->x) < g_config.tanks[TANK_TYPE_BARRIER].barrierSize && fabs(ty - ob->y) < g_config.tanks[TANK_TYPE_BARRIER].barrierSize) {
+                blocked = 1;
+            }
+        }
+        // 检查与敌人
+        for (int i = 0; i < MAX_ENEMIES && !blocked; i++) {
+            if (g_game.enemies[i].health <= 0) continue;
+            if (fabs(tx - g_game.enemies[i].x) < g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 + TANK_SIZE &&
+                fabs(ty - g_game.enemies[i].y) < g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 + TANK_SIZE) {
+                blocked = 1;
+            }
+        }
+        // 检查与玩家
+        if (!blocked) {
+            if (fabs(tx - g_game.player.x) < g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 + TANK_SIZE &&
+                fabs(ty - g_game.player.y) < g_config.tanks[TANK_TYPE_BARRIER].barrierSize/2.0 + TANK_SIZE) {
+                blocked = 1;
+            }
+        }
+
+        if (!blocked) {
+            bx = tx;
+            by = ty;
+            found = 1;
+            break;
+        }
+    }
+
+    if (!found) return;  // 找不到空位，取消本次投放
+
+    g_game.barriers[slotIdx].x = bx;
+    g_game.barriers[slotIdx].y = by;
+    g_game.barriers[slotIdx].size = g_config.tanks[TANK_TYPE_BARRIER].barrierSize;
+    g_game.barriers[slotIdx].health = g_config.tanks[TANK_TYPE_BARRIER].barrierHealth;
+    g_game.barriers[slotIdx].maxHealth = g_config.tanks[TANK_TYPE_BARRIER].barrierHealth;
+    g_game.barriers[slotIdx].timer = g_config.tanks[TANK_TYPE_BARRIER].barrierDuration;
+    g_game.barriers[slotIdx].active = 1;
+    g_game.barriers[slotIdx].ownerIndex = ownerIndex;
+}
+
+int CheckTankBarrierCollision(Tank tank) {
+    for (int i = 0; i < MAX_BARRIERS; i++) {
+        if (!g_game.barriers[i].active) continue;
+        Barrier* b = &g_game.barriers[i];
+        if (tank.x + TANK_SIZE > b->x - b->size / 2.0 &&
+            tank.x - TANK_SIZE < b->x + b->size / 2.0 &&
+            tank.y + TANK_SIZE > b->y - b->size / 2.0 &&
+            tank.y - TANK_SIZE < b->y + b->size / 2.0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int CheckRectBarrierCollision(Tank tank) {
+    for (int i = 0; i < MAX_BARRIERS; i++) {
+        if (!g_game.barriers[i].active) continue;
+        Barrier* b = &g_game.barriers[i];
+        if (tank.x + TANK_SIZE > b->x - b->size / 2.0 &&
+            tank.x - TANK_SIZE < b->x + b->size / 2.0 &&
+            tank.y + TANK_SIZE > b->y - b->size / 2.0 &&
+            tank.y - TANK_SIZE < b->y + b->size / 2.0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int GetCircleBarrierCollisionNormal(Tank* tank, double* nx, double* ny) {
+    (void)tank; (void)nx; (void)ny;
+    return 0;
+}
+
+void ResolveCircleBarrierPenetration(Tank* tank) {
+    (void)tank;
+}
+
+// ============================================================================
+// 护盾系统
+// ============================================================================
+
+void InitShields(void) {
+    for (int i = 0; i < MAX_SHIELDS_POOL; i++) {
+        g_game.shields[i].active = 0;
+    }
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        g_game.shieldAssignCooldown[i] = 0;
+    }
+    g_game.shieldSpawnCooldown = g_config.tanks[TANK_TYPE_SHIELD].spawnInterval;
+}
+
+void UpdateShields(void) {
+    for (int i = 0; i < MAX_SHIELDS_POOL; i++) {
+        if (!g_game.shields[i].active) continue;
+        Shield* s = &g_game.shields[i];
+        if (s->regenTimer > 0) {
+            s->regenTimer--;
+            if (s->regenTimer <= 0) {
+                s->health = s->maxHealth;
+            }
+            continue;
+        }
+        // 目标坦克死亡则移除
+        if (s->targetIndex >= 0 && s->targetIndex < MAX_ENEMIES) {
+            if (g_game.enemies[s->targetIndex].health <= 0) {
+                s->active = 0;
+                continue;
+            }
+        }
+        // 所属护盾坦克死亡则移除
+        if (s->ownerIndex >= 0 && s->ownerIndex < MAX_ENEMIES) {
+            if (g_game.enemies[s->ownerIndex].health <= 0 ||
+                g_game.enemies[s->ownerIndex].tankType != TANK_TYPE_SHIELD) {
+                s->active = 0;
+                continue;
+            }
+        }
+        // 更新位置（跟随目标坦克）
+        double tx, ty;
+        if (s->targetIndex >= 0 && s->targetIndex < MAX_ENEMIES) {
+            tx = g_game.enemies[s->targetIndex].x;
+            ty = g_game.enemies[s->targetIndex].y;
+        } else {
+            s->active = 0;
+            continue;
+        }
+        s->x = tx;
+        s->y = ty;
+
+        // 朝向更新（定期朝向玩家）
+        s->updateTimer--;
+        if (s->updateTimer <= 0) {
+            double dx = g_game.player.x - tx;
+            double dy = g_game.player.y - ty;
+            double ang = atan2(dy, dx);
+            s->angle = (int)(ang * 180.0 / PI);
+            s->updateTimer = g_config.tanks[TANK_TYPE_SHIELD].shieldUpdateInterval;
+        }
+    }
+}
+
+int AssignShield(int ownerIndex, int targetIndex) {
+    if (ownerIndex < 0 || ownerIndex >= MAX_ENEMIES) return 0;
+    if (targetIndex < 0 || targetIndex >= MAX_ENEMIES) return 0;
+    if (g_game.enemies[ownerIndex].health <= 0) return 0;
+    if (g_game.enemies[ownerIndex].tankType != TANK_TYPE_SHIELD) return 0;
+    if (g_game.enemies[targetIndex].health <= 0) return 0;
+    // 检查所属护盾坦克已维持的护盾数
+    if (CountActiveShieldsOfOwner(ownerIndex) >= MAX_SHIELDS_PER_TANK) return 0;
+    // 检查目标是否已有护盾
+    if (CountActiveShieldsOnTarget(targetIndex) >= 1) return 0;
+
+    for (int i = 0; i < MAX_SHIELDS_POOL; i++) {
+        if (!g_game.shields[i].active) {
+            Shield* s = &g_game.shields[i];
+            s->x = g_game.enemies[targetIndex].x;
+            s->y = g_game.enemies[targetIndex].y;
+            s->maxHealth = g_config.tanks[TANK_TYPE_SHIELD].shieldHp;
+            s->health = g_config.tanks[TANK_TYPE_SHIELD].shieldHp;
+            s->angle = 0;
+            s->updateTimer = 0;
+            s->regenTimer = 0;
+            s->targetIndex = targetIndex;
+            s->ownerIndex = ownerIndex;
+            s->active = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void RemoveShieldByTarget(int targetIndex) {
+    for (int i = 0; i < MAX_SHIELDS_POOL; i++) {
+        if (g_game.shields[i].active && g_game.shields[i].targetIndex == targetIndex) {
+            g_game.shields[i].active = 0;
+        }
+    }
+}
+
+void RemoveShieldsOfOwner(int ownerIndex) {
+    for (int i = 0; i < MAX_SHIELDS_POOL; i++) {
+        if (g_game.shields[i].active && g_game.shields[i].ownerIndex == ownerIndex) {
+            g_game.shields[i].active = 0;
+        }
+    }
+}
+
+int CountActiveShieldsOfOwner(int ownerIndex) {
+    int count = 0;
+    for (int i = 0; i < MAX_SHIELDS_POOL; i++) {
+        if (g_game.shields[i].active && g_game.shields[i].ownerIndex == ownerIndex) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int CountActiveShieldsOnTarget(int targetIndex) {
+    int count = 0;
+    for (int i = 0; i < MAX_SHIELDS_POOL; i++) {
+        if (g_game.shields[i].active && g_game.shields[i].targetIndex == targetIndex) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// 判断子弹是否命中指定坦克的护盾弧形（返回护盾伤害，0 表示未命中）
+int GetShieldHit(double bx, double by, int targetIndex, int dmg) {
+    if (targetIndex < 0 || targetIndex >= MAX_ENEMIES) return 0;
+    for (int i = 0; i < MAX_SHIELDS_POOL; i++) {
+        if (!g_game.shields[i].active) continue;
+        Shield* s = &g_game.shields[i];
+        if (s->targetIndex != targetIndex) continue;
+        if (s->regenTimer > 0) continue;
+
+        double dx = bx - s->x;
+        double dy = by - s->y;
+        double dist = sqrt(dx*dx + dy*dy);
+        if (dist > g_config.tanks[TANK_TYPE_SHIELD].shieldRadius + BULLET_SIZE || dist < g_config.tanks[TANK_TYPE_SHIELD].shieldRadius - BULLET_SIZE) continue;
+
+        double bulletAng = atan2(dy, dx) * 180.0 / PI;
+        double shieldAng = (double)s->angle;
+        double diff = bulletAng - shieldAng;
+        while (diff > 180.0) diff -= 360.0;
+        while (diff < -180.0) diff += 360.0;
+        if (fabs(diff) > g_config.tanks[TANK_TYPE_SHIELD].shieldArcAngle / 2.0) continue;
+
+        s->health -= dmg;
+        if (s->health <= 0) {
+            s->regenTimer = g_config.tanks[TANK_TYPE_SHIELD].shieldRegenFrames;
+            s->health = 0;
+        }
+        return dmg;
+    }
+    return 0;
+}
+
+// 检查碰撞
+void CheckCollisions() {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (g_game.bullets[i].active) {
+            // 1. 检测永久障碍物
+            for (int j = 0; j < PERMANENT_OBSTACLE_COUNT; j++) {
+                int hitPermanent = 0;
+                if (g_game.permanentObstacles[j].type == 0) {
+                    // 矩形碰撞
+                    if (g_game.bullets[i].x > g_game.permanentObstacles[j].x - g_game.permanentObstacles[j].width / 2 &&
+                            g_game.bullets[i].x < g_game.permanentObstacles[j].x + g_game.permanentObstacles[j].width / 2 &&
+                            g_game.bullets[i].y > g_game.permanentObstacles[j].y - g_game.permanentObstacles[j].height / 2 &&
+                            g_game.bullets[i].y < g_game.permanentObstacles[j].y + g_game.permanentObstacles[j].height / 2) {
+                        hitPermanent = 1;
+                    }
+                } else {
+                    double dx = g_game.bullets[i].x - g_game.permanentObstacles[j].x;
+                    double dy = g_game.bullets[i].y - g_game.permanentObstacles[j].y;
+                    double distance = dx * dx + dy * dy;
+                    double radiusSum = BULLET_SIZE + (g_game.permanentObstacles[j].width / 2.0);
+                    if (distance < radiusSum * radiusSum) {
+                        hitPermanent = 1;
+                    }
+                }
+                if (hitPermanent) {
+                    if (g_game.bullets[i].isSlow) {
+                        CreateSlowZone(g_game.bullets[i].x, g_game.bullets[i].y);
+                    }
+                    g_game.bullets[i].active = 0;
+                    break;
+                }
+            }
+
+            // 2. 检测可破坏障碍物
+            if (g_game.bullets[i].active) {
+                for (int j = 0; j < DESTROYABLE_OBSTACLE_COUNT; j++) {
+                    if (g_game.destroyableObstacles[j].health > 0) {
+                        int hit = 0;
+                        if (g_game.destroyableObstacles[j].type == 0) {
+                            // 矩形碰撞
+                            if (g_game.bullets[i].x > g_game.destroyableObstacles[j].x - g_game.destroyableObstacles[j].width / 2 &&
+                                    g_game.bullets[i].x < g_game.destroyableObstacles[j].x + g_game.destroyableObstacles[j].width / 2 &&
+                                    g_game.bullets[i].y > g_game.destroyableObstacles[j].y - g_game.destroyableObstacles[j].height / 2 &&
+                                    g_game.bullets[i].y < g_game.destroyableObstacles[j].y + g_game.destroyableObstacles[j].height / 2) {
+                                hit = 1;
+                            }
+                        } else {
+                            double dx = g_game.bullets[i].x - g_game.destroyableObstacles[j].x;
+                            double dy = g_game.bullets[i].y - g_game.destroyableObstacles[j].y;
+                            double distance = dx * dx + dy * dy;
+                            double radiusSum = BULLET_SIZE + (g_game.destroyableObstacles[j].width / 2.0);
+                            if (distance < radiusSum * radiusSum) {
+                                hit = 1;
+                            }
+                        }
+                        if (hit) {
+                            if (g_game.bullets[i].isSlow) {
+                                CreateSlowZone(g_game.bullets[i].x, g_game.bullets[i].y);
+                            }
+                            g_game.destroyableObstacles[j].health -= 5;
+                            g_game.bullets[i].active = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3. 屏障碰撞
+            if (g_game.bullets[i].active) {
+                for (int j = 0; j < MAX_BARRIERS; j++) {
+                    if (!g_game.barriers[j].active) continue;
+                    Barrier* b = &g_game.barriers[j];
+                    if (g_game.bullets[i].x > b->x - b->size / 2.0 &&
+                        g_game.bullets[i].x < b->x + b->size / 2.0 &&
+                        g_game.bullets[i].y > b->y - b->size / 2.0 &&
+                        g_game.bullets[i].y < b->y + b->size / 2.0) {
+                        if (g_game.bullets[i].isSlow) {
+                            CreateSlowZone(g_game.bullets[i].x, g_game.bullets[i].y);
+                        }
+                        int dmg = g_game.bullets[i].isPlayer ? g_game.player.attackPower : 5;
+                        b->health -= dmg;
+                        if (b->health <= 0) {
+                            b->active = 0;
+                        }
+                        g_game.bullets[i].active = 0;
+                        break;
+                    }
+                }
+            }
+
+            if (g_game.bullets[i].active && !g_game.bullets[i].isPlayer) {
+                double dx = g_game.bullets[i].x - g_game.player.x;
+                double dy = g_game.bullets[i].y - g_game.player.y;
+                double hitDist = TANK_SIZE + BULLET_SIZE;
+                if (dx * dx + dy * dy < hitDist * hitDist) {
+                    int damage = 10;
+
+                    if (g_game.bullets[i].shooterIndex >= 0 && g_game.bullets[i].shooterIndex < MAX_ENEMIES) {
+                        damage = g_game.enemies[g_game.bullets[i].shooterIndex].attackPower;
+                    }
+
+                    if (g_game.bullets[i].isSlow) {
+                        CreateSlowZone(g_game.bullets[i].x, g_game.bullets[i].y);
+                    }
+                    g_game.player.health -= damage;
+                    g_game.bullets[i].active = 0;
+                    if (g_game.player.health <= 0) {
+                        g_game.state = GAME_STATE_OVER;
+                    }
+                }
+            }
+
+            // 4. 玩家子弹命中敌人
+            if (g_game.bullets[i].active && g_game.bullets[i].isPlayer) {
+                for (int j = 0; j < MAX_ENEMIES; j++) {
+                    if (g_game.enemies[j].health > 0) {
+                        // 先检查护盾
+                        int shieldDmg = GetShieldHit(g_game.bullets[i].x, g_game.bullets[i].y, j, g_game.player.attackPower);
+                        if (shieldDmg > 0) {
+                            g_game.bullets[i].active = 0;
+                            break;
+                        }
+
+                        double dx = g_game.bullets[i].x - g_game.enemies[j].x;
+                        double dy = g_game.bullets[i].y - g_game.enemies[j].y;
+                        double hitDist = TANK_SIZE + BULLET_SIZE;
+                        if (dx * dx + dy * dy < hitDist * hitDist) {
+                            g_game.enemies[j].health -= g_game.player.attackPower;
+                            g_game.bullets[i].active = 0;
+                            
+                            if (g_game.enemies[j].health <= 0) {
+                                // 销毁该敌人的 C++ 行为组件（子弹击杀路径）
+                                EnemyBehavior_Destroy(g_game.enemies[j].behavior);
+                                g_game.enemies[j].behavior = NULL;
+                                // 清理该敌人的护盾
+                                RemoveShieldByTarget(j);
+                                RemoveShieldsOfOwner(j);
+
+                                if (g_game.enemies[j].tankType == TANK_TYPE_ELITE) {
+                                    g_game.score += 300;
+                                } else if (g_game.enemies[j].tankType == TANK_TYPE_SCOUT) {
+                                    g_game.score += 150;
+                                } else if (g_game.enemies[j].tankType == TANK_TYPE_SLOWER) {
+                                    g_game.score += 250;
+                                } else if (g_game.enemies[j].tankType == TANK_TYPE_SUICIDE) {
+                                    g_game.score += 200;
+                                } else if (g_game.enemies[j].tankType == TANK_TYPE_BARRIER) {
+                                    g_game.score += 300;
+                                } else if (g_game.enemies[j].tankType == TANK_TYPE_SHIELD) {
+                                    g_game.score += 400;
+                                } else {
+                                    g_game.score += 100;
+                                }
+                                g_game.enemyCount--;
+
+                                // 清理该敌人投放的屏障
+                                if (g_game.enemies[j].tankType == TANK_TYPE_BARRIER) {
+                                    for (int bi = 0; bi < MAX_BARRIERS; bi++) {
+                                        if (g_game.barriers[bi].active && g_game.barriers[bi].ownerIndex == j) {
+                                            g_game.barriers[bi].active = 0;
+                                        }
+                                    }
+                                }
+                                
+                                // 检测解锁
+                                if (g_game.mode == GAME_MODE_ENDLESS) {
+                                    TankType unlocked = TANK_TYPE_COUNT;
+                                    const char* msg = NULL;
+                                    if (g_game.score >= g_config.tanks[TANK_TYPE_ELITE].spawnScore && !g_game.eliteUnlocked) {
+                                        g_game.eliteUnlocked = 1;
+                                        unlocked = TANK_TYPE_ELITE;
+                                        msg = "Elite tanks unlocked";
+                                    }
+                                    else if (g_game.score >= g_config.tanks[TANK_TYPE_SCOUT].spawnScore && !g_game.scoutUnlocked) {
+                                        g_game.scoutUnlocked = 1;
+                                        unlocked = TANK_TYPE_SCOUT;
+                                        msg = "Scout tanks unlocked";
+                                    }
+                                    else if (g_game.score >= g_config.tanks[TANK_TYPE_SUICIDE].spawnScore && !g_game.suicideUnlocked) {
+                                        g_game.suicideUnlocked = 1;
+                                        unlocked = TANK_TYPE_SUICIDE;
+                                        msg = "Suicide tanks unlocked";
+                                    }
+                                    else if (g_game.score >= g_config.tanks[TANK_TYPE_SLOWER].spawnScore && !g_game.slowerUnlocked) {
+                                        g_game.slowerUnlocked = 1;
+                                        unlocked = TANK_TYPE_SLOWER;
+                                        msg = "Slower tanks unlocked";
+                                    }
+                                    else if (g_game.score >= g_config.tanks[TANK_TYPE_BARRIER].spawnScore && !g_game.barrierUnlocked) {
+                                        g_game.barrierUnlocked = 1;
+                                        unlocked = TANK_TYPE_BARRIER;
+                                        msg = "Barrier tanks unlocked";
+                                    }
+                                    else if (g_game.score >= g_config.tanks[TANK_TYPE_SHIELD].spawnScore && !g_game.shieldUnlocked) {
+                                        g_game.shieldUnlocked = 1;
+                                        unlocked = TANK_TYPE_SHIELD;
+                                        msg = "Shield tanks unlocked";
+                                    }
+                                    if (unlocked != TANK_TYPE_COUNT) {
+                                        g_game.newlyUnlockedType = unlocked;
+                                        if (msg && g_game.unlockMessageTimer == 0) {
+                                            strcpy(g_game.unlockMessage, msg);
+                                            g_game.unlockMessageTimer = 120;
+                                            g_game.showUnlockMessage = 1;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 检测坦克与障碍物碰撞
+int CheckTankObstacleCollision(Tank tank) {
+    // 检测永久障碍物
+    for (int i = 0; i < PERMANENT_OBSTACLE_COUNT; i++) {
+        if (g_game.permanentObstacles[i].type == 0) {
+            if (tank.x + TANK_SIZE > g_game.permanentObstacles[i].x - g_game.permanentObstacles[i].width / 2 &&
+                    tank.x - TANK_SIZE < g_game.permanentObstacles[i].x + g_game.permanentObstacles[i].width / 2 &&
+                    tank.y + TANK_SIZE > g_game.permanentObstacles[i].y - g_game.permanentObstacles[i].height / 2 &&
+                    tank.y - TANK_SIZE < g_game.permanentObstacles[i].y + g_game.permanentObstacles[i].height / 2) {
+                return 1;
+            }
+        } else {
+            double dx = tank.x - g_game.permanentObstacles[i].x;
+            double dy = tank.y - g_game.permanentObstacles[i].y;
+            double distance = dx * dx + dy * dy;
+            double radiusSum = TANK_CIRCLE_RADIUS + (g_game.permanentObstacles[i].width / 2.0);
+            if (distance < radiusSum * radiusSum) {
+                return 1;
+            }
+        }
+    }
+
+    // 检查可破坏障碍物
+    for (int i = 0; i < DESTROYABLE_OBSTACLE_COUNT; i++) {
+        if (g_game.destroyableObstacles[i].health > 0) {
+            if (g_game.destroyableObstacles[i].type == 0) {
+                if (tank.x + TANK_SIZE > g_game.destroyableObstacles[i].x - g_game.destroyableObstacles[i].width / 2 &&
+                        tank.x - TANK_SIZE < g_game.destroyableObstacles[i].x + g_game.destroyableObstacles[i].width / 2 &&
+                        tank.y + TANK_SIZE > g_game.destroyableObstacles[i].y - g_game.destroyableObstacles[i].height / 2 &&
+                        tank.y - TANK_SIZE < g_game.destroyableObstacles[i].y + g_game.destroyableObstacles[i].height / 2) {
+                    return 1;
+                }
+            } else {
+                double dx = tank.x - g_game.destroyableObstacles[i].x;
+                double dy = tank.y - g_game.destroyableObstacles[i].y;
+                double distance = dx * dx + dy * dy;
+                double radiusSum = TANK_CIRCLE_RADIUS + (g_game.destroyableObstacles[i].width / 2.0);
+                if (distance < radiusSum * radiusSum) {
+                    return 1;
+                }
+            }
+        }
+    }
+
+    // 检查屏障
+    if (CheckTankBarrierCollision(tank)) return 1;
+
+    return 0;
+}
+
+// 只检测矩形障碍物碰撞（用于分轴移动，圆形单独处理切线滑动）
+int CheckRectObstacleCollision(Tank tank) {
+    for (int i = 0; i < PERMANENT_OBSTACLE_COUNT; i++) {
+        if (g_game.permanentObstacles[i].type != 0) continue;
+        if (tank.x + TANK_SIZE > g_game.permanentObstacles[i].x - g_game.permanentObstacles[i].width / 2 &&
+                tank.x - TANK_SIZE < g_game.permanentObstacles[i].x + g_game.permanentObstacles[i].width / 2 &&
+                tank.y + TANK_SIZE > g_game.permanentObstacles[i].y - g_game.permanentObstacles[i].height / 2 &&
+                tank.y - TANK_SIZE < g_game.permanentObstacles[i].y + g_game.permanentObstacles[i].height / 2) {
+            return 1;
+        }
+    }
+    for (int i = 0; i < DESTROYABLE_OBSTACLE_COUNT; i++) {
+        if (g_game.destroyableObstacles[i].health <= 0) continue;
+        if (g_game.destroyableObstacles[i].type != 0) continue;
+        if (tank.x + TANK_SIZE > g_game.destroyableObstacles[i].x - g_game.destroyableObstacles[i].width / 2 &&
+                tank.x - TANK_SIZE < g_game.destroyableObstacles[i].x + g_game.destroyableObstacles[i].width / 2 &&
+                tank.y + TANK_SIZE > g_game.destroyableObstacles[i].y - g_game.destroyableObstacles[i].height / 2 &&
+                tank.y - TANK_SIZE < g_game.destroyableObstacles[i].y + g_game.destroyableObstacles[i].height / 2) {
+            return 1;
+        }
+    }
+    // 屏障（都是矩形）
+    if (CheckRectBarrierCollision(tank)) return 1;
+    return 0;
+}
+
+// 获取与圆形障碍物的碰撞法线（从圆心指向坦克），返回是否碰撞
+int GetCircleCollisionNormal(Tank* tank, double* nx, double* ny) {
+    double bestDist = 1e18;
+    double bestNx = 0, bestNy = 0;
+    int hit = 0;
+
+    for (int i = 0; i < PERMANENT_OBSTACLE_COUNT; i++) {
+        if (g_game.permanentObstacles[i].type != 1) continue;
+        double dx = tank->x - g_game.permanentObstacles[i].x;
+        double dy = tank->y - g_game.permanentObstacles[i].y;
+        double dist = sqrt(dx*dx + dy*dy);
+        double radiusSum = TANK_CIRCLE_RADIUS + g_game.permanentObstacles[i].width / 2.0;
+        if (dist < radiusSum && dist < bestDist && dist > 1e-6) {
+            bestDist = dist;
+            bestNx = dx / dist;
+            bestNy = dy / dist;
+            hit = 1;
+        }
+    }
+    for (int i = 0; i < DESTROYABLE_OBSTACLE_COUNT; i++) {
+        if (g_game.destroyableObstacles[i].health <= 0) continue;
+        if (g_game.destroyableObstacles[i].type != 1) continue;
+        double dx = tank->x - g_game.destroyableObstacles[i].x;
+        double dy = tank->y - g_game.destroyableObstacles[i].y;
+        double dist = sqrt(dx*dx + dy*dy);
+        double radiusSum = TANK_CIRCLE_RADIUS + g_game.destroyableObstacles[i].width / 2.0;
+        if (dist < radiusSum && dist < bestDist && dist > 1e-6) {
+            bestDist = dist;
+            bestNx = dx / dist;
+            bestNy = dy / dist;
+            hit = 1;
+        }
+    }
+
+    if (hit) {
+        *nx = bestNx;
+        *ny = bestNy;
+    }
+    return hit;
+}
+
+// 把坦克推出所有相交的圆形障碍物
+// 用于切线滑动后，因圆弧弯曲而切入圆内的修正
+void ResolveCirclePenetration(Tank* tank) {
+    for (int iter = 0; iter < 5; iter++) {
+        double nx, ny;
+        if (!GetCircleCollisionNormal(tank, &nx, &ny)) break;
+
+        // 找到最近圆的穿透深度
+        double minPen = 1e18;
+        for (int i = 0; i < PERMANENT_OBSTACLE_COUNT; i++) {
+            if (g_game.permanentObstacles[i].type != 1) continue;
+            double dx = tank->x - g_game.permanentObstacles[i].x;
+            double dy = tank->y - g_game.permanentObstacles[i].y;
+            double dist = sqrt(dx*dx + dy*dy);
+            double radiusSum = TANK_CIRCLE_RADIUS + g_game.permanentObstacles[i].width / 2.0;
+            double pen = radiusSum - dist;
+            if (pen > 0 && pen < minPen) minPen = pen;
+        }
+        for (int i = 0; i < DESTROYABLE_OBSTACLE_COUNT; i++) {
+            if (g_game.destroyableObstacles[i].health <= 0) continue;
+            if (g_game.destroyableObstacles[i].type != 1) continue;
+            double dx = tank->x - g_game.destroyableObstacles[i].x;
+            double dy = tank->y - g_game.destroyableObstacles[i].y;
+            double dist = sqrt(dx*dx + dy*dy);
+            double radiusSum = TANK_CIRCLE_RADIUS + g_game.destroyableObstacles[i].width / 2.0;
+            double pen = radiusSum - dist;
+            if (pen > 0 && pen < minPen) minPen = pen;
+        }
+
+        if (minPen >= 1e18) break;
+        // 沿法线方向推出穿透深度
+        tank->x += nx * minPen;
+        tank->y += ny * minPen;
+    }
+}
+
+// 将坦克推出矩形障碍物内部（从嵌入最浅的一侧推出）
+// 处理永久矩形障碍物和可破坏矩形障碍物
+void ResolveRectPenetration(Tank* tank) {
+    double halfSize = TANK_SIZE;  // 与 CheckTankObstacleCollision 保持一致（TANK_SIZE=16 是半边长）
+    for (int iter = 0; iter < 3; iter++) {  // 最多迭代3次，处理多障碍物叠加
+        int resolved = 0;
+
+        for (int i = 0; i < PERMANENT_OBSTACLE_COUNT; i++) {
+            if (g_game.permanentObstacles[i].type != 0) continue;
+            PermanentObstacle o = g_game.permanentObstacles[i];
+            double oLeft = o.x - o.width / 2.0;
+            double oRight = o.x + o.width / 2.0;
+            double oTop = o.y - o.height / 2.0;
+            double oBottom = o.y + o.height / 2.0;
+
+            double tLeft = tank->x - halfSize;
+            double tRight = tank->x + halfSize;
+            double tTop = tank->y - halfSize;
+            double tBottom = tank->y + halfSize;
+
+            // 检测是否重叠
+            if (tRight <= oLeft || tLeft >= oRight || tBottom <= oTop || tTop >= oBottom)
+                continue;
+
+            // 计算四个方向的重叠深度，选最小的推出
+            double penLeft = tRight - oLeft;      // 从左边推出
+            double penRight = oRight - tLeft;     // 从右边推出
+            double penTop = tBottom - oTop;       // 从上边推出
+            double penBottom = oBottom - tTop;    // 从下边推出
+
+            double minPen = penLeft;
+            int pushDir = 0;  // 0=左,1=右,2=上,3=下
+            if (penRight < minPen) { minPen = penRight; pushDir = 1; }
+            if (penTop < minPen) { minPen = penTop; pushDir = 2; }
+            if (penBottom < minPen) { minPen = penBottom; pushDir = 3; }
+
+            switch (pushDir) {
+                case 0: tank->x = oLeft - halfSize - 0.1; break;
+                case 1: tank->x = oRight + halfSize + 0.1; break;
+                case 2: tank->y = oTop - halfSize - 0.1; break;
+                case 3: tank->y = oBottom + halfSize + 0.1; break;
+            }
+            resolved = 1;
+        }
+
+        for (int i = 0; i < DESTROYABLE_OBSTACLE_COUNT; i++) {
+            if (g_game.destroyableObstacles[i].health <= 0) continue;
+            if (g_game.destroyableObstacles[i].type != 0) continue;
+            Obstacle o = g_game.destroyableObstacles[i];
+            double oLeft = o.x - o.width / 2.0;
+            double oRight = o.x + o.width / 2.0;
+            double oTop = o.y - o.height / 2.0;
+            double oBottom = o.y + o.height / 2.0;
+
+            double tLeft = tank->x - halfSize;
+            double tRight = tank->x + halfSize;
+            double tTop = tank->y - halfSize;
+            double tBottom = tank->y + halfSize;
+
+            if (tRight <= oLeft || tLeft >= oRight || tBottom <= oTop || tTop >= oBottom)
+                continue;
+
+            double penLeft = tRight - oLeft;
+            double penRight = oRight - tLeft;
+            double penTop = tBottom - oTop;
+            double penBottom = oBottom - tTop;
+
+            double minPen = penLeft;
+            int pushDir = 0;
+            if (penRight < minPen) { minPen = penRight; pushDir = 1; }
+            if (penTop < minPen) { minPen = penTop; pushDir = 2; }
+            if (penBottom < minPen) { minPen = penBottom; pushDir = 3; }
+
+            switch (pushDir) {
+                case 0: tank->x = oLeft - halfSize - 0.1; break;
+                case 1: tank->x = oRight + halfSize + 0.1; break;
+                case 2: tank->y = oTop - halfSize - 0.1; break;
+                case 3: tank->y = oBottom + halfSize + 0.1; break;
+            }
+            resolved = 1;
+        }
+
+        if (!resolved) break;
+    }
+}

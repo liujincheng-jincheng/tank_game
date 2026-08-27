@@ -1,0 +1,295 @@
+{
+	"player":	{
+		"speed":	6,
+		"health":	100,
+		"attack":	10
+	},
+	"bullets":	{
+		"speedPlayer":	12,
+		"speedNormal":	7,
+		"speedElite":	6,
+		"speedScout":	9,
+		"speedSlower":	4,
+		"speedDefault":	7
+	},
+	"ai":	{
+		"safeDistance":	300,
+		"retreatMargin":	20,
+		"spawnClearRadius":	140
+	},
+	"pressure":	{
+		"limitLevel":	10,
+		"limitMin":	5,
+		"limitMax":	14,
+		"spawnSpeedFactorMin":	0.5,
+		"spawnSpeedFactorMax":	1.5
+	},
+	"tanks":	{
+		"normal":	{
+			"speed":	2,
+			"health":	30,
+			"attack":	10,
+			"cooldown":	180,
+			"cooldownJitter":	60,
+			"pressure":	1,
+			"maxOnField":	5,
+			"spawnScore":	0,
+			"spawnInterval":	200,
+			"suicideSpeedArmed":	0,
+			"suicideTriggerDist":	0,
+			"suicideFuseFrames":	0,
+			"suicideExplosionRadius":	0,
+			"slowerZoneRadius":	0,
+			"slowerZoneDuration":	0,
+			"slowerSlowFactor":	0,
+			"slowerBulletDetonateDist":	0,
+			"barrierDeployRadius":	0,
+			"barrierDeployCooldown":	0,
+			"barrierHealth":	0,
+			"barrierSize":	0,
+			"barrierDuration":	0,
+			"shieldHp":	0,
+			"shieldArcAngle":	0,
+			"shieldRadius":	0,
+			"shieldUpdateInterval":	0,
+			"shieldRegenFrames":	0
+		},
+		"elite":	{
+			"speed":	2,
+			"health":	80,
+			"attack":	25,
+			"cooldown":	150,
+			"cooldownJitter":	60,
+			"pressure":	2,
+			"maxOnField":	3,
+			"spawnScore":	1000,
+			"spawnInterval":	300,
+			"suicideSpeedArmed":	0,
+			"suicideTriggerDist":	0,
+			"suicideFuseFrames":	0,
+			"suicideExplosionRadius":	0,
+			"slowerZoneRadius":	0,
+			"slowerZoneDuration":	0,
+			"slowerSlowFactor":	0,
+			"slowerBulletDetonateDist":	0,
+			"barrierDeployRadius":	0,
+			"barrierDeployCooldown":	0,
+			"barrierHealth":	0,
+			"barrierSize":	0,
+			"barrierDuration":	0,
+			"shieldHp":	0,
+			"shieldArcAngle":	0,
+			"shieldRadius":	0,
+			"shieldUpdateInterval":	0,
+			"shieldRegenFrames":	0
+		},
+		"scout":	{
+			"speed":	4,
+			"health":	20,
+			"attack":	10,
+			"cooldown":	40,
+			"cooldownJitter":	30,
+			"pressure":	3,
+			"maxOnField":	3,
+			"spawnScore":	2000,
+			"spawnInterval":	200,
+			"suicideSpeedArmed":	0,
+			"suicideTriggerDist":	0,
+			"suicideFuseFrames":	0,
+			"suicideExplosionRadius":	0,
+			"slowerZoneRadius":	0,
+			"slowerZoneDuration":	0,
+			"slowerSlowFactor":	0,
+			"slowerBulletDetonateDist":	0,
+			"barrierDeployRadius":	0,
+			"barrierDeployCooldown":	0,
+			"barrierHealth":	0,
+			"barrierSize":	0,
+			"barrierDuration":	0,
+			"shieldHp":	0,
+			"shieldArcAngle":	0,
+			"shieldRadius":	0,
+			"shieldUpdateInterval":	0,
+			"shieldRegenFrames":	0
+		},
+		"suicide":	{
+			"speed":	7,
+			"health":	25,
+			"attack":	60,
+			"cooldown":	0,
+			"cooldownJitter":	0,
+			"pressure":	2,
+			"maxOnField":	1,
+			"spawnScore":	3000,
+			"spawnInterval":	400,
+			"suicideSpeedArmed":	3,
+			"suicideTriggerDist":	50,
+			"suicideFuseFrames":	40,
+			"suicideExplosionRadius":	90,
+			"slowerZoneRadius":	0,
+			"slowerZoneDuration":	0,
+			"slowerSlowFactor":	0,
+			"slowerBulletDetonateDist":	0,
+			"barrierDeployRadius":	0,
+			"barrierDeployCooldown":	0,
+			"barrierHealth":	0,
+			"barrierSize":	0,
+			"barrierDuration":	0,
+			"shieldHp":	0,
+			"shieldArcAngle":	0,
+			"shieldRadius":	0,
+			"shieldUpdateInterval":	0,
+			"shieldRegenFrames":	0
+		},
+		"slower":	{
+			"speed":	1,
+			"health":	60,
+			"attack":	5,
+			"cooldown":	240,
+			"cooldownJitter":	60,
+			"pressure":	3,
+			"maxOnField":	2,
+			"spawnScore":	4500,
+			"spawnInterval":	500,
+			"suicideSpeedArmed":	0,
+			"suicideTriggerDist":	0,
+			"suicideFuseFrames":	0,
+			"suicideExplosionRadius":	0,
+			"slowerZoneRadius":	70,
+			"slowerZoneDuration":	360,
+			"slowerSlowFactor":	0.35,
+			"slowerBulletDetonateDist":	12,
+			"barrierDeployRadius":	0,
+			"barrierDeployCooldown":	0,
+			"barrierHealth":	0,
+			"barrierSize":	0,
+			"barrierDuration":	0,
+			"shieldHp":	0,
+			"shieldArcAngle":	0,
+			"shieldRadius":	0,
+			"shieldUpdateInterval":	0,
+			"shieldRegenFrames":	0
+		},
+		"barrier":	{
+			"speed":	0,
+			"health":	60,
+			"attack":	0,
+			"cooldown":	0,
+			"cooldownJitter":	0,
+			"pressure":	3,
+			"maxOnField":	2,
+			"spawnScore":	6000,
+			"spawnInterval":	600,
+			"suicideSpeedArmed":	0,
+			"suicideTriggerDist":	0,
+			"suicideFuseFrames":	0,
+			"suicideExplosionRadius":	0,
+			"slowerZoneRadius":	0,
+			"slowerZoneDuration":	0,
+			"slowerSlowFactor":	0,
+			"slowerBulletDetonateDist":	0,
+			"barrierDeployRadius":	100,
+			"barrierDeployCooldown":	300,
+			"barrierHealth":	30,
+			"barrierSize":	48,
+			"barrierDuration":	600,
+			"shieldHp":	0,
+			"shieldArcAngle":	0,
+			"shieldRadius":	0,
+			"shieldUpdateInterval":	0,
+			"shieldRegenFrames":	0
+		},
+		"shield":	{
+			"speed":	1,
+			"health":	80,
+			"attack":	10,
+			"cooldown":	120,
+			"cooldownJitter":	40,
+			"pressure":	3,
+			"maxOnField":	2,
+			"spawnScore":	8000,
+			"spawnInterval":	600,
+			"suicideSpeedArmed":	0,
+			"suicideTriggerDist":	0,
+			"suicideFuseFrames":	0,
+			"suicideExplosionRadius":	0,
+			"slowerZoneRadius":	0,
+			"slowerZoneDuration":	0,
+			"slowerSlowFactor":	0,
+			"slowerBulletDetonateDist":	0,
+			"barrierDeployRadius":	0,
+			"barrierDeployCooldown":	0,
+			"barrierHealth":	0,
+			"barrierSize":	0,
+			"barrierDuration":	0,
+			"shieldHp":	30,
+			"shieldArcAngle":	120,
+			"shieldRadius":	22,
+			"shieldUpdateInterval":	30,
+			"shieldRegenFrames":	300
+		}
+	},
+	"unlockStages":	{
+		"normal":	{
+			"decayMode":	true
+		},
+		"elite":	[{
+				"score":	1500,
+				"mode":	0
+			}, {
+				"score":	5000,
+				"mode":	1,
+				"maxCount":	2
+			}],
+		"scout":	[{
+				"score":	2500,
+				"mode":	0
+			}],
+		"suicide":	[],
+		"slower":	[],
+		"barrier":	[{
+				"score":	7000,
+				"mode":	0
+			}],
+		"shield":	[{
+				"score":	9000,
+				"mode":	0
+			}]
+	},
+	"pressureCurve":	{
+		"interpMode":	0,
+		"points":	[{
+				"score":	0,
+				"pressureLimit":	5,
+				"tankCounts":	[5, 0, 0, 0, 0, 0, 0]
+			}, {
+				"score":	1000,
+				"pressureLimit":	7,
+				"tankCounts":	[4, 1, 0, 0, 0, 0, 0]
+			}, {
+				"score":	1500,
+				"pressureLimit":	8,
+				"tankCounts":	[4, 3, 0, 0, 0, 0, 0]
+			}, {
+				"score":	2000,
+				"pressureLimit":	9,
+				"tankCounts":	[3, 3, 1, 0, 0, 0, 0]
+			}, {
+				"score":	3000,
+				"pressureLimit":	10,
+				"tankCounts":	[3, 3, 3, 1, 0, 0, 0]
+			}, {
+				"score":	4500,
+				"pressureLimit":	12,
+				"tankCounts":	[3, 3, 3, 1, 2, 0, 0]
+			}, {
+				"score":	6000,
+				"pressureLimit":	13,
+				"tankCounts":	[2, 3, 3, 1, 2, 1, 0]
+			}, {
+				"score":	8000,
+				"pressureLimit":	14,
+				"tankCounts":	[2, 2, 3, 1, 2, 2, 2]
+			}]
+	}
+}
