@@ -2281,6 +2281,15 @@ int BackPack_QuickEquipFirstAmmo(void) {
 // P2：装备系统（引擎/武器/战术）
 // ============================================================================
 
+// 游戏内短提示（复用解锁消息通道）：顶部居中显示约 2 秒
+static void ShowGameMessage(const char* msg) {
+    if (!msg) return;
+    strncpy(g_game.unlockMessage, msg, sizeof(g_game.unlockMessage) - 1);
+    g_game.unlockMessage[sizeof(g_game.unlockMessage) - 1] = '\0';
+    g_game.unlockMessageTimer = 120;
+    g_game.showUnlockMessage = 1;
+}
+
 // 判断物品类型属于哪个装备槽（0=引擎 1=武器 2=战术 -1=非装备）
 int GetEquipmentSlot(ItemType type) {
     if (type <= ITEM_NONE || type >= ITEM_TYPE_COUNT) return -1;
@@ -2314,6 +2323,26 @@ int BackPack_EquipItemFromSlot(int slotIdx) {
 
     int equipSlot = GetEquipmentSlot(slot->type);
     if (equipSlot < 0) return 0;
+
+    // B 方案：引擎助推器是"加成件"（+20 kW），不允许顶掉主引擎槽的标准引擎。
+    // 自动改道副引擎槽：副槽为空直接装，副槽已占用则拒绝并提示。
+    // （P3 副槽解锁系统尚未上线，此处不做解锁校验）
+    if (slot->type == ENGINE_BOOSTER) {
+        if (g_game.equippedSecondaryEngine != ITEM_NONE) {
+            ShowGameMessage("副引擎槽已占用，无法装备引擎助推器");
+            return 0;
+        }
+        // 装备仍在坦克上：槽位转移，总重量不变（与主槽逻辑一致）
+        ItemType itemType = slot->type;
+        g_game.equippedSecondaryEngine = itemType;
+        slot->count--;
+        if (slot->count <= 0) {
+            slot->type = ITEM_NONE;
+            slot->count = 0;
+        }
+        UpdatePlayerEnginePower();
+        return 1;
+    }
 
     // 确定目标槽指针
     ItemType* targetSlot = NULL;
@@ -2397,14 +2426,19 @@ int BackPack_UnequipItemToBag(int equipSlot) {
 }
 
 // 获取引擎速度加成（effectiveSpeed 计算用）
+// B 方案：主槽与副槽加成叠加（副槽目前只会装引擎助推器 +2.0）
 double GetEngineSpeedBonus(void) {
+    double bonus = 0.0;
     switch (g_game.equippedEngine) {
-        case ENGINE_STANDARD: return  0.0;
-        case HEAVY_ENGINE:    return -0.5;   // 重型引擎：速度-0.5
-        case ENGINE_BOOSTER:  return  2.0;   // 引擎助推器：速度+2.0
-        case RAPID_ENGINE:    return  1.0;   // 快速引擎：速度+1.0
-        default:              return  0.0;
+        case ENGINE_STANDARD: bonus += 0.0;  break;
+        case HEAVY_ENGINE:    bonus += -0.5; break;  // 重型引擎：速度-0.5
+        case ENGINE_BOOSTER:  bonus += 2.0;  break;  // 引擎助推器：速度+2.0（主槽兼容旧路径）
+        case RAPID_ENGINE:    bonus += 1.0;  break;  // 快速引擎：速度+1.0
+        default:              break;
     }
+    // 副引擎槽：助推器与主槽引擎叠加
+    if (g_game.equippedSecondaryEngine == ENGINE_BOOSTER) bonus += 2.0;
+    return bonus;
 }
 
 // 获取引擎射速加成倍率（1.0=无加成，1.3=+30%）
